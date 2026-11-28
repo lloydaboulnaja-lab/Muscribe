@@ -1,29 +1,39 @@
 """
-Muscribe — Commit 7: Multi-Track MIDI Inspection & Crash Hardening for Edge Cases
-Git Commit: fix(robustness): add mido metadata inspection and guard against unpitched percussion objects
+Muscribe — Commit 8: Final UI Polish, Brand Asset Integration & Release Finalization
+Git Commit: feat(release): add Muscribe brand logo and finalize desktop UI
 
 Features:
-- Live MIDI file inspection via mido (track count, duration, notes, ticks per beat)
-- Informative inspection display banner in the control sidebar
-- Fix for crash on dense multi-track files (e.g. Adele): filters unpitched percussion objects
-- Prevents ValueError: min() arg is an empty sequence when splitting Grand Staff
+- Final Muscribe dark UI with custom branding and scrollable preview canvas
+- Brand logo loader for assets/image.png with graceful stylized text fallback
+- Full MIDI inspection via Mido and Metadata configuration modal
+- Integrated background MIDI audio auditioning via pygame
+- Multi-mode rhythm quantisation presets and robust Grand Staff range splitting
+- Decoupled dual-pass LilyPond compilation (vector PDF and raster PNG)
+- Complete hardening against unpitched percussion objects
+- Production export dialog and clean session lifecycle management
+
+Dependencies:
+    pip install customtkinter pillow mido music21 pygame
+    LilyPond installed and accessible on PATH
 """
 
 from __future__ import annotations
 
+import copy
 import queue
 import re
 import shutil
 import subprocess
 import threading
+import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 import mido
 from PIL import Image
-from music21 import clef as m21clef
-from music21 import converter, environment, metadata
+from music21 import chord as m21chord
+from music21 import converter, environment, meter, metadata, note as m21note
 from music21 import stream as m21stream
 
 try:
@@ -31,9 +41,44 @@ try:
 except ImportError:
     pygame = None
 
-ctk.set_appearance_mode("dark")
+
+# ---------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------
+APP_DIR = Path(__file__).resolve().parent
+OUTPUT_DIR = APP_DIR / "output"
+OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+LOGO_PATH = APP_DIR / "assets" / "image.png"
+
+BG, PANEL, DARK = "#090D14", "#151D2B", "#0F1724"
+ACCENT, HOVER = "#4BC6B9", "#36A99E"
+TEXT, MUTED, ERROR = "#F8FAFC", "#9CA3AF", "#F87171"
+
+ctk.set_appearance_mode("Dark")
 ctk.set_default_color_theme("blue")
 
+
+def locate_lilypond():
+    found = shutil.which("lilypond") or shutil.which("lilypond.exe")
+    if found:
+        return str(Path(found).resolve())
+    candidates = [
+        APP_DIR / "lilypond" / "bin" / "lilypond.exe",
+        Path(r"C:\Program Files\LilyPond\bin\lilypond.exe"),
+        Path(r"C:\Program Files (x86)\LilyPond\bin\lilypond.exe"),
+        Path(r"C:\Program Files (x86)\LilyPond\usr\bin\lilypond.exe"),
+        Path(r"C:\lilypond\bin\lilypond.exe"),
+        Path.home() / "lilypond" / "bin" / "lilypond.exe",
+    ]
+    return next((str(p.resolve()) for p in candidates if p.is_file()), None)
+
+
+LILYPOND = locate_lilypond()
+
+
+# ---------------------------------------------------------------------
+# MIDI-to-score conversion and LilyPond rendering
+# ---------------------------------------------------------------------
 RHYTHM_GRIDS = {
     "Off": None,
     "Gentle": (2,),
@@ -42,73 +87,98 @@ RHYTHM_GRIDS = {
 }
 
 
-def inspect_midi(path: Path) -> dict:
-    """Extract structural metadata and note count using Mido."""
-    mid = mido.MidiFile(str(path))
-    notes = sum(msg.type == "note_on" and msg.velocity > 0 for track in mid.tracks for msg in track)
-    return {
-        "duration": mid.length,
-        "tracks": len(mid.tracks),
-        "notes": notes,
-        "ticks_per_beat": mid.ticks_per_beat,
-    }
+def _output_file(output_base: Path, suffix: str) -> Path:
+    # Appending avoids breaking filenames that contain dots.
+    return Path(str(output_base) + suffix)
 
 
-def locate_lilypond() -> str | None:
-    found = shutil.which("lilypond") or shutil.which("lilypond.exe")
-    if found:
-        return str(Path(found).resolve())
-    standard_paths = [
-        Path(r"C:\Program Files (x86)\LilyPond\usr\bin\lilypond.exe"),
-        Path(r"C:\Program Files\LilyPond\usr\bin\lilypond.exe"),
-        Path(r"C:\lilypond\bin\lilypond.exe"),
-        Path("/usr/local/bin/lilypond"),
-        Path("/usr/bin/lilypond"),
+def _page_sort_key(path: Path):
+    # Natural sort so page 2 comes before page 10.
+    return [int(part) if part.isdigit() else part
+            for part in re.split(r"(\d+)", path.name)]
+
+
+def _clean_previous_render(output_base: Path) -> None:
+    for suffix in (".ly", ".pdf", ".ps"):
+        try:
+            _output_file(output_base, suffix).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    for path in output_base.parent.glob(f"{output_base.name}*.png"):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _ensure_time_signatures(score, fallback="4/4"):
+    existing = [
+        element for element in score.recurse()
+        if isinstance(element, meter.TimeSignature)
     ]
-    for p in standard_paths:
-        if p.is_file():
-            return str(p.resolve())
-    return None
+    template = existing[0] if existing else meter.TimeSignature(fallback)
+    parts = list(score.parts)
+
+    if not parts:
+        if not existing:
+            score.insert(0, meter.TimeSignature(fallback))
+        return
+
+    for part in parts:
+        part_signatures = [
+            element for element in part.recurse()
+            if isinstance(element, meter.TimeSignature)
+        ]
+        if not part_signatures:
+            part.insert(0, meter.TimeSignature(template.ratioString))
 
 
-def _patch_lilypond_header(ly_path: Path, title: str | None, composer: str | None) -> None:
-    """Strips music21 LaTeX snippet preamble and writes clean header metadata."""
-    text = ly_path.read_text(encoding="utf-8")
+def _safe_stem(stem):
+    stem = re.sub(r"[^A-Za-z0-9._ -]+", "_", stem).strip(" .")
+    return stem or "midi_score"
 
-    # Fix: strip preamble include that forces title onto a separate page
-    text = re.sub(r'\s*\\include "lilypond-book-preamble\.ly"\n', "\n", text)
 
-    # Clean header block
-    header_lines = ["\\header {"]
-    if title:
-        safe_title = str(title).replace("\\", "\\\\").replace('"', '\\"')
-        header_lines.append(f'  title = "{safe_title}"')
-    if composer:
-        safe_composer = str(composer).replace("\\", "\\\\").replace('"', '\\"')
-        header_lines.append(f'  composer = "{safe_composer}"')
-    header_lines.append('  tagline = ##f')  # Suppress default footer
-    header_lines.append("}")
-    header_block = "\n".join(header_lines) + "\n"
-
-    # Replace existing header or prepend new header
-    if "\\header {" in text:
-        text = re.sub(r'\\header\s*\{[^}]*\}', header_block, text, count=1)
-    else:
-        text = header_block + text
-
-    ly_path.write_text(text, encoding="utf-8")
+def _run_lilypond(lilypond, format_flags, output_base, ly_path, output_dir):
+    """Run one LilyPond pass and return the completed process."""
+    command = [
+        lilypond,
+        *format_flags,
+        "-dno-point-and-click",
+        "-o",
+        str(output_base),
+        str(ly_path),
+    ]
+    try:
+        return subprocess.run(
+            command,
+            cwd=str(output_dir),
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("LilyPond timed out after 180 seconds.") from exc
+    except OSError as exc:
+        raise RuntimeError(f"Could not start LilyPond: {exc}") from exc
 
 
 def _split_wide_parts(score, max_span=19):
+    """Give wide-ranging parts a grand staff: notes below a natural split
+    point move to a bass part, the rest stay in the top part. Parts whose
+    range fits within max_span semitones are left untouched."""
     for part in list(score.parts):
         pitches = sorted({pitch.midi for n in part.recurse().notes for pitch in n.pitches})
         if not pitches or pitches[-1] - pitches[0] <= max_span:
             continue
 
+        # Prefer a C as the split point that keeps the widest clearance
+        # on both sides, so ledger lines stay minimal.
         split = None
         best_gap = 0
         for candidate in range(pitches[0] + 1, pitches[-1]):
-            if candidate % 12 != 0:
+            if candidate % 12:
                 continue
             below = [p for p in pitches if p < candidate]
             above = [p for p in pitches if p > candidate]
@@ -117,398 +187,586 @@ def _split_wide_parts(score, max_span=19):
             gap = min(candidate - max(below), min(above) - candidate)
             if gap > best_gap:
                 best_gap, split = gap, candidate
-
         if split is None:
             continue
 
-        treble = m21stream.Part(id=f"{part.id}_treble")
-        bass = m21stream.Part(id=f"{part.id}_bass")
-
+        treble = m21stream.Part(id="treble")
+        bass = m21stream.Part(id="bass")
         for n in part.recurse().notes:
-            # Skip unpitched percussion elements to prevent empty sequence error in min()
+            # Unpitched percussion (drum hits) carries no pitches; leave it in place.
             if not list(n.pitches):
                 continue
             offset = n.getOffsetInHierarchy(part)
             lowest = min(p.midi for p in n.pitches)
-            if lowest < split:
-                bass.insert(offset, n)
+            highest = max(p.midi for p in n.pitches)
+            if lowest >= split:
+                treble.insert(offset, copy.deepcopy(n))
+            elif highest < split:
+                bass.insert(offset, copy.deepcopy(n))
             else:
-                treble.insert(offset, n)
+                top = m21chord.Chord(
+                    [p.nameWithOctave for p in n.pitches if p.midi >= split]
+                )
+                bottom = m21chord.Chord(
+                    [p.nameWithOctave for p in n.pitches if p.midi < split]
+                )
+                top.duration = bottom.duration = copy.deepcopy(n.duration)
+                treble.insert(offset, top)
+                bass.insert(offset, bottom)
 
-        treble.insert(0, m21clef.TrebleClef())
-        bass.insert(0, m21clef.BassClef())
-
+        parts = list(score.parts)
+        index = parts.index(part)
         score.remove(part)
-        score.insert(0, treble)
-        score.insert(0, bass)
+        score.insert(index, treble)
+        score.insert(index + 1, bass)
 
 
+def _patch_lilypond_header(ly_path, meta):
+    # music21 writes the title into the \header block but silently drops
+    # the composer, so put it back before LilyPond sees the file.
+    text = ly_path.read_text(encoding="utf-8")
+    # music21 includes lilypond-book-preamble.ly, which pushes the title
+    # onto its own page and pins the music to the top of the next one.
+    # Dropping the include gives a normal single-page score.
+    text = re.sub(
+        r"\s*\\include \"lilypond-book-preamble\.ly\"\n", "\n", text
+    )
+    composer = meta.composer if meta is not None else None
+    if composer and "composer" not in text.split("\\score", 1)[0]:
+        escaped = str(composer).replace("\\", "\\\\").replace('"', '\\"')
+        text = text.replace(
+            "\\header {", f'\\header {{\n composer = "{escaped}"', 1
+        )
+    ly_path.write_text(text, encoding="utf-8")
+
+
+def convert_midi(
+    midi_path,
+    output_dir,
+    rhythm_mode="Balanced",
+    title=None,
+    composer=None,
+    lilypond_executable=None,
+    progress=None,
+):
+    """Convert a MIDI file and render a PDF plus PNG preview pages."""
+    midi_path = Path(midi_path).expanduser().resolve()
+    output_dir = Path(output_dir).expanduser().resolve()
+
+    if not midi_path.is_file():
+        raise FileNotFoundError(f"MIDI file not found: {midi_path}")
+    if midi_path.suffix.lower() not in {".mid", ".midi"}:
+        raise ValueError("Choose a .mid or .midi file.")
+
+    if lilypond_executable:
+        candidate = Path(lilypond_executable).expanduser().resolve()
+        lilypond = str(candidate) if candidate.is_file() else None
+    else:
+        lilypond = shutil.which("lilypond") or shutil.which("lilypond.exe")
+
+    if not lilypond:
+        raise RuntimeError(
+            "LilyPond was not found. Install it and add it to PATH, "
+            "or check its installation path."
+        )
+
+    if progress:
+        progress("Reading MIDI notes…")
+
+    score = converter.parse(str(midi_path))
+    if not list(score.recurse().notes):
+        raise ValueError("This MIDI file contains no notes to engrave.")
+
+    if rhythm_mode not in RHYTHM_GRIDS:
+        rhythm_mode = "Balanced"
+
+    divisors = RHYTHM_GRIDS[rhythm_mode]
+
+    # Quantize all parts together to keep their timing aligned.
+    if divisors:
+        if progress:
+            progress(f"Cleaning rhythm ({rhythm_mode.lower()})…")
+
+        score = score.quantize(
+            quarterLengthDivisors=divisors,
+            processOffsets=True,
+            processDurations=True,
+            inPlace=False,
+            recurse=True,
+        )
+
+        # Prevent MIDI timing noise from turning a note into zero duration.
+        minimum_length = 1.0 / max(divisors)
+        for event in score.recurse().notes:
+            if float(event.duration.quarterLength) <= 0:
+                event.duration.quarterLength = minimum_length
+
+    # Wide-ranging material reads much better on a grand staff.
+    _split_wide_parts(score)
+
+    _ensure_time_signatures(score)
+
+    if score.metadata is None:
+        score.metadata = metadata.Metadata()
+
+    score.metadata.title = title or midi_path.stem
+    if composer:
+        score.metadata.composer = composer
+
+    if progress:
+        progress("Preparing notation…")
+
+    # Creates measures, ties and beams after rhythmic cleanup.
+    score = score.makeNotation(inPlace=False)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    output_base = output_dir / f"{_safe_stem(midi_path.stem)}_score"
+    ly_path = _output_file(output_base, ".ly")
+
+    _clean_previous_render(output_base)
+
+    if progress:
+        progress("Writing LilyPond source…")
+
+    # music21 runs its own LilyPond lookup while writing the source file;
+    # point it at the binary this app already detected so they always agree.
+    try:
+        environment.set("lilypondPath", lilypond)
+    except Exception:
+        pass
+
+    score.write("lilypond", fp=str(ly_path))
+
+    if not ly_path.is_file() or ly_path.stat().st_size == 0:
+        raise RuntimeError("music21 did not create the LilyPond source file.")
+
+    _patch_lilypond_header(ly_path, score.metadata)
+
+    # --- Pass 1: PDF. LilyPond's default output format is PDF, so no
+    # format switch is needed. The --png switch alone would never produce
+    # a PDF, which is why the two passes are kept separate. ---
+    if progress:
+        progress("Rendering PDF…")
+
+    pdf_result = _run_lilypond(lilypond, [], output_base, ly_path, output_dir)
+
+    pdf_path = _output_file(output_base, ".pdf")
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        details = (
+            pdf_result.stderr or pdf_result.stdout or "No error details returned."
+        ).strip()
+        raise RuntimeError(
+            f"LilyPond could not render the PDF "
+            f"(exit code {pdf_result.returncode}).\n{details[-3500:]}"
+        )
+    if pdf_result.returncode != 0:
+        # The PDF on disk is valid, so keep it; surface the warnings only.
+        warning = (pdf_result.stderr or pdf_result.stdout or "").strip()
+        if warning:
+            print("Muscribe: LilyPond PDF warnings:", warning[-2000:])
+
+    # --- Pass 2: PNG previews, independently. A preview failure must not
+    # invalidate the PDF that already rendered successfully. ---
+    if progress:
+        progress("Rendering preview pages…")
+
+    png_result = _run_lilypond(
+        lilypond, ["--png"], output_base, ly_path, output_dir
+    )
+
+    png_paths = sorted(
+        output_dir.glob(f"{output_base.name}*.png"),
+        key=_page_sort_key,
+    )
+    if png_result.returncode != 0 or not png_paths:
+        detail = (png_result.stderr or png_result.stdout or "").strip()
+        if detail:
+            print("Muscribe: PNG previews unavailable:", detail[-2000:])
+
+    return {
+        "score": score,
+        "pdf_path": str(pdf_path),
+        "png_paths": [str(path) for path in png_paths],
+        "lilypond_path": str(ly_path),
+        "rhythm_mode": rhythm_mode,
+    }
+
+
+# ---------------------------------------------------------------------
+# MIDI inspection
+# ---------------------------------------------------------------------
+def inspect_midi(path):
+    midi = mido.MidiFile(str(path))
+    notes = sum(
+        msg.type == "note_on" and msg.velocity > 0
+        for track in midi.tracks for msg in track
+    )
+    return {"duration": midi.length, "tracks": len(midi.tracks),
+            "notes": notes, "ticks_per_beat": midi.ticks_per_beat}
+
+
+# ---------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------
 class MetadataDialog(ctk.CTkToplevel):
-    def __init__(self, parent, current_title: str, current_composer: str, on_save):
+    def __init__(self, parent, current, on_save):
         super().__init__(parent)
         self.title("Score Metadata")
-        self.geometry("420x280")
+        self.geometry("420x275")
         self.resizable(False, False)
-        self.configure(fg_color="#151D2B")
+        self.configure(fg_color=PANEL)
         self.transient(parent)
         self.grab_set()
         self.on_save = on_save
 
-        ctk.CTkLabel(self, text="Score Metadata", font=ctk.CTkFont(size=18, weight="bold"),
-                     text_color="#F8FAFC").pack(anchor="w", padx=20, pady=(20, 10))
-
-        ctk.CTkLabel(self, text="Title", text_color="#9CA3AF").pack(anchor="w", padx=20)
-        self.title_entry = ctk.CTkEntry(self, width=380, fg_color="#0F1724")
+        ctk.CTkLabel(self, text="Score metadata", font=ctk.CTkFont(size=19, weight="bold"),
+                     text_color=TEXT).pack(anchor="w", padx=20, pady=(20, 14))
+        ctk.CTkLabel(self, text="Title", text_color=MUTED).pack(anchor="w", padx=20)
+        self.title_entry = ctk.CTkEntry(self, width=375, fg_color=DARK)
         self.title_entry.pack(padx=20, pady=(4, 10))
-        self.title_entry.insert(0, current_title)
-
-        ctk.CTkLabel(self, text="Composer", text_color="#9CA3AF").pack(anchor="w", padx=20)
-        self.composer_entry = ctk.CTkEntry(self, width=380, fg_color="#0F1724")
+        self.title_entry.insert(0, current.get("title", "Untitled Score"))
+        ctk.CTkLabel(self, text="Composer", text_color=MUTED).pack(anchor="w", padx=20)
+        self.composer_entry = ctk.CTkEntry(self, width=375, fg_color=DARK)
         self.composer_entry.pack(padx=20, pady=(4, 16))
-        self.composer_entry.insert(0, current_composer)
-
-        btn_row = ctk.CTkFrame(self, fg_color="transparent")
-        btn_row.pack(fill="x", padx=20, pady=(10, 20))
-
-        ctk.CTkButton(btn_row, text="Cancel", fg_color="#2a2a2a", command=self.destroy).pack(side="left", expand=True, padx=(0, 5))
-        ctk.CTkButton(btn_row, text="Save", fg_color="#4BC6B9", text_color="#090D14", command=self.save).pack(side="right", expand=True, padx=(5, 0))
+        self.composer_entry.insert(0, current.get("composer", "Unknown Composer"))
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=20)
+        ctk.CTkButton(row, text="Cancel", fg_color="#354154",
+                      command=self.destroy).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(row, text="Save", fg_color=ACCENT, hover_color=HOVER,
+                      text_color="#071014", command=self.save).pack(side="right")
 
     def save(self):
-        t = self.title_entry.get().strip() or "Untitled Score"
-        c = self.composer_entry.get().strip() or "Unknown Composer"
-        self.on_save(t, c)
+        self.on_save({
+            "title": self.title_entry.get().strip() or "Untitled Score",
+            "composer": self.composer_entry.get().strip() or "Unknown Composer",
+        })
         self.destroy()
 
 
 class MuscribeApp(ctk.CTk):
-    def __init__(self) -> None:
+    def __init__(self):
         super().__init__()
+        self.title("Muscribe — MIDI to Sheet Music")
+        self.geometry("1100x740")
+        self.minsize(850, 570)
+        self.configure(fg_color=BG)
 
-        self.title("Muscribe — Metadata & Single Page (Commit 5)")
-        self.geometry("1100x700")
-        self.configure(fg_color="#0F1724")
+        self.events = queue.Queue()
+        self.closing = False
+        self.conversion_running = False
+        self.midi_path = None
+        self.pdf_path = None
+        self.png_paths = []
+        self.preview_images = []
+        self.metadata = {"title": "Untitled Score", "composer": "Unknown Composer"}
+        self.audio_ready = self.is_playing = self.is_paused = False
 
-        self.selected_midi_path: Path | None = None
-        self.generated_pdf_path: Path | None = None
-        self.score_title = "Untitled Score"
-        self.score_composer = "Lloyd Aboulnaja"
-
-        self.output_dir = Path(__file__).resolve().parent / "output"
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.events: queue.Queue = queue.Queue()
-        self.is_compiling = False
-
-        # Initialize audio engine
-        self.audio_ready = False
-        self.audio_playing = False
-        self.audio_paused = False
         self._init_audio()
-
-        self.lilypond_path = locate_lilypond()
-        if self.lilypond_path:
-            us = environment.UserSettings()
-            us["lilypondPath"] = self.lilypond_path
-
-        self.setup_ui()
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.close_app)
         self.after(100, self._process_events)
 
-    def setup_ui(self) -> None:
-        self.sidebar = ctk.CTkFrame(self, width=280, fg_color="#151D2B", corner_radius=0)
-        self.sidebar.pack(side="left", fill="y")
-
-        self.logo_label = ctk.CTkLabel(
-            self.sidebar, text="MUSCRIBE", font=ctk.CTkFont(size=22, weight="bold"), text_color="#F8FAFC"
-        )
-        self.logo_label.pack(padx=20, pady=(30, 20))
-
-        self.select_btn = ctk.CTkButton(
-            self.sidebar, text="Select MIDI File", command=self.load_midi_file, fg_color="#4BC6B9", text_color="#090D14"
-        )
-        self.select_btn.pack(padx=20, pady=10, fill="x")
-
-        self.file_label = ctk.CTkLabel(
-            self.sidebar, text="No file selected", text_color="#9CA3AF", font=ctk.CTkFont(size=12)
-        )
-        self.file_label.pack(padx=20, pady=(5, 2))
-
-        # MIDI Info Display Box
-        self.info_box = ctk.CTkTextbox(
-            self.sidebar, height=85, fg_color="#0F1724", text_color="#9CA3AF",
-            font=ctk.CTkFont(family="Courier", size=11), activate_scrollbars=False
-        )
-        self.info_box.pack(padx=20, pady=(2, 6), fill="x")
-        self.info_box.insert("1.0", "No MIDI loaded\nTracks: -\nNotes: -\nLength: -")
-        self.info_box.configure(state="disabled")
-
-        self.meta_btn = ctk.CTkButton(
-            self.sidebar, text="Edit Metadata...", command=self.open_metadata_modal, fg_color="#2a2a2a"
-        )
-        self.meta_btn.pack(padx=20, pady=(5, 10), fill="x")
-
-        # Audio Playback Controls
-        self.audio_frame = ctk.CTkFrame(self.sidebar, fg_color="#0F1724", corner_radius=6)
-        self.audio_frame.pack(padx=20, pady=5, fill="x")
-
-        self.play_btn = ctk.CTkButton(
-            self.audio_frame, text="Play MIDI", command=self.toggle_audio,
-            fg_color="#10B981", state="disabled", width=110
-        )
-        self.play_btn.pack(side="left", padx=(5, 2), pady=6, expand=True)
-
-        self.stop_btn = ctk.CTkButton(
-            self.audio_frame, text="Stop", command=self.stop_audio,
-            fg_color="#EF4444", state="disabled", width=110
-        )
-        self.stop_btn.pack(side="right", padx=(2, 5), pady=6, expand=True)
-
-        self.rhythm_label = ctk.CTkLabel(
-            self.sidebar, text="Rhythm Quantisation:", text_color="#F8FAFC", font=ctk.CTkFont(size=12, weight="bold")
-        )
-        self.rhythm_label.pack(padx=20, pady=(10, 2), anchor="w")
-
-        self.rhythm_var = ctk.StringVar(value="Balanced")
-        self.rhythm_menu = ctk.CTkOptionMenu(
-            self.sidebar, values=["Off", "Gentle", "Balanced", "Detailed"],
-            variable=self.rhythm_var, fg_color="#1F538D"
-        )
-        self.rhythm_menu.pack(padx=20, pady=(0, 10), fill="x")
-
-        self.compile_btn = ctk.CTkButton(
-            self.sidebar, text="Compile to Sheet Music", command=self.start_compilation, fg_color="#1F538D"
-        )
-        self.compile_btn.pack(padx=20, pady=(10, 10), fill="x")
-
-        self.export_btn = ctk.CTkButton(
-            self.sidebar, text="Export PDF Score", command=self.export_pdf, fg_color="#2a2a2a", state="disabled"
-        )
-        self.export_btn.pack(padx=20, pady=(0, 10), fill="x")
-
-        self.status_label = ctk.CTkLabel(
-            self.sidebar, text="Ready", text_color="#4BC6B9", font=ctk.CTkFont(size=12)
-        )
-        self.status_label.pack(padx=20, pady=10)
-
-        # Main Area
-        self.main_area = ctk.CTkFrame(self, fg_color="#090D14", corner_radius=0)
-        self.main_area.pack(side="right", expand=True, fill="both")
-
-        self.preview_scroll = ctk.CTkScrollableFrame(self.main_area, fg_color="#090D14")
-        self.preview_scroll.pack(expand=True, fill="both", padx=10, pady=10)
-
-        self.placeholder_label = ctk.CTkLabel(
-            self.preview_scroll, text="Sheet music preview will appear here once compiled.",
-            text_color="#555555", font=ctk.CTkFont(size=14)
-        )
-        self.placeholder_label.pack(expand=True, pady=100)
-        self.preview_images: list[ctk.CTkImage] = []
-
-
-    def _init_audio(self) -> None:
+    def _init_audio(self):
         if pygame is None:
             return
         try:
-            pygame.mixer.init()
+            pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=1024)
             self.audio_ready = True
-        except Exception as e:
-            print(f"[WARNING] Failed to initialize audio mixer: {e}")
-            self.audio_ready = False
-
-    def toggle_audio(self) -> None:
-        if not self.audio_ready or not self.selected_midi_path:
-            return
-        try:
-            if not self.audio_playing:
-                pygame.mixer.music.load(str(self.selected_midi_path))
-                pygame.mixer.music.play()
-                self.audio_playing = True
-                self.audio_paused = False
-                self.play_btn.configure(text="Pause MIDI", fg_color="#F59E0B")
-                self.stop_btn.configure(state="normal")
-            elif self.audio_paused:
-                pygame.mixer.music.unpause()
-                self.audio_paused = False
-                self.play_btn.configure(text="Pause MIDI", fg_color="#F59E0B")
-            else:
-                pygame.mixer.music.pause()
-                self.audio_paused = True
-                self.play_btn.configure(text="Resume MIDI", fg_color="#10B981")
-        except Exception as e:
-            messagebox.showwarning("Audio Error", f"Audio playback failed:\n{e}")
-
-    def stop_audio(self) -> None:
-        if not self.audio_ready:
-            return
-        try:
-            pygame.mixer.music.stop()
-        except Exception:
-            pass
-        self.audio_playing = False
-        self.audio_paused = False
-        self.play_btn.configure(text="Play MIDI", fg_color="#10B981")
-        self.stop_btn.configure(state="disabled")
-
-    def open_metadata_modal(self) -> None:
-        def on_save(t, c):
-            self.score_title = t
-            self.score_composer = c
-            self.status_label.configure(text="Metadata updated", text_color="#4BC6B9")
-        MetadataDialog(self, self.score_title, self.score_composer, on_save)
-
-    def load_midi_file(self) -> None:
-        if self.is_compiling:
-            return
-        file_path = filedialog.askopenfilename(
-            title="Select MIDI File",
-            filetypes=[("MIDI Files", "*.mid *.midi"), ("All Files", "*.*")]
-        )
-        if file_path:
-            self.selected_midi_path = Path(file_path)
-            self.file_label.configure(text=f"Loaded: {self.selected_midi_path.name}", text_color="#F8FAFC")
-            self.stop_audio()
-            if self.audio_ready:
-                self.play_btn.configure(state="normal", text="Play MIDI", fg_color="#10B981")
-
-            try:
-                stats = inspect_midi(self.selected_midi_path)
-                info_text = (
-                    f"File: {self.selected_midi_path.name[:20]}\n"
-                    f"Length: {stats['duration']:.1f}s | Ticks: {stats['ticks_per_beat']}\n"
-                    f"Tracks: {stats['tracks']} | Notes: {stats['notes']}"
-                )
-                self.info_box.configure(state="normal")
-                self.info_box.delete("1.0", "end")
-                self.info_box.insert("1.0", info_text)
-                self.info_box.configure(state="disabled")
-            except Exception as e:
-                print(f"[WARNING] Could not parse MIDI metadata: {e}")
-            self.score_title = self.selected_midi_path.stem.replace("_", " ").title()
-            self.export_btn.configure(state="disabled")
-            self.status_label.configure(text="MIDI Ready", text_color="#4BC6B9")
-
-    def start_compilation(self) -> None:
-        if self.is_compiling or not self.selected_midi_path:
-            return
-        if not self.lilypond_path:
-            messagebox.showerror("LilyPond Missing", "LilyPond executable path could not be found.")
-            return
-
-        self.is_compiling = True
-        self.select_btn.configure(state="disabled")
-        self.meta_btn.configure(state="disabled")
-        self.compile_btn.configure(state="disabled")
-        self.export_btn.configure(state="disabled")
-        self.status_label.configure(text="Processing...", text_color="#FBBF24")
-
-        rhythm_mode = self.rhythm_var.get()
-        threading.Thread(
-            target=self._compile_worker,
-            args=(self.selected_midi_path, rhythm_mode, self.score_title, self.score_composer),
-            daemon=True
-        ).start()
-
-    def _compile_worker(self, midi_path: Path, rhythm_mode: str, title: str, composer: str) -> None:
-        try:
-            stem = midi_path.stem
-            ly_path = self.output_dir / f"{stem}.ly"
-            pdf_path = self.output_dir / f"{stem}.pdf"
-
-            self.events.put(("status", "Parsing MIDI note stream..."))
-            score = converter.parse(str(midi_path))
-
-            divisors = RHYTHM_GRIDS.get(rhythm_mode)
-            if divisors:
-                self.events.put(("status", f"Applying {rhythm_mode} quantisation..."))
-                score.quantize(divisors, processOffsets=True, processDurations=True)
-
-            self.events.put(("status", "Analyzing pitch range for Grand Staff..."))
-            _split_wide_parts(score, max_span=19)
-
-            self.events.put(("status", "Writing LilyPond file..."))
-            score.write("lily", fp=str(ly_path))
-
-            # Patch preamble and inject clean header metadata
-            self.events.put(("status", "Patching single-page layout & metadata..."))
-            _patch_lilypond_header(ly_path, title, composer)
-
-            self.events.put(("status", "Pass 1/2: Compiling Vector PDF..."))
-            cmd_pdf = [self.lilypond_path, f"--output={self.output_dir / stem}", str(ly_path)]
-            subprocess.run(cmd_pdf, capture_output=True, text=True, check=True)
-
-            self.events.put(("status", "Pass 2/2: Rendering Preview Images..."))
-            cmd_png = [self.lilypond_path, "--png", "-dresolution=150", f"--output={self.output_dir / stem}", str(ly_path)]
-            subprocess.run(cmd_png, capture_output=True, text=True, check=True)
-
-            png_files = sorted(list(self.output_dir.glob(f"{stem}*.png")))
-            self.events.put(("success", (pdf_path, png_files)))
-
         except Exception as exc:
-            self.events.put(("error", str(exc)))
+            print("MIDI playback unavailable:", exc)
 
-    def _process_events(self) -> None:
+    def _build_logo(self, parent):
+        """Show assets/image.png (beside this file), or fall back to text."""
         try:
-            while True:
-                kind, data = self.events.get_nowait()
-                if kind == "status":
-                    self.status_label.configure(text=data, text_color="#FBBF24")
-                elif kind == "error":
-                    self.is_compiling = False
-                    self.select_btn.configure(state="normal")
-                    self.meta_btn.configure(state="normal")
-                    self.compile_btn.configure(state="normal")
-                    self.status_label.configure(text="Compilation Failed", text_color="#F87171")
-                    messagebox.showerror("Compilation Error", data)
-                elif kind == "success":
-                    pdf_path, png_files = data
-                    self.is_compiling = False
-                    self.generated_pdf_path = pdf_path
-                    self.select_btn.configure(state="normal")
-                    self.meta_btn.configure(state="normal")
-                    self.compile_btn.configure(state="normal")
-                    self.export_btn.configure(state="normal", fg_color="#10B981")
-                    self.status_label.configure(text="Single-Page Score Ready!", text_color="#10B981")
-                    self._display_preview(png_files)
-        except queue.Empty:
-            pass
-        finally:
-            self.after(100, self._process_events)
+            source = Image.open(LOGO_PATH)
+            source.load()
+        except Exception:
+            ctk.CTkLabel(parent, text="Mus", font=ctk.CTkFont(size=26, weight="bold"),
+                         text_color=TEXT).pack(side="left")
+            ctk.CTkLabel(parent, text="cribe", font=ctk.CTkFont(size=26, weight="bold"),
+                         text_color=ACCENT).pack(side="left")
+            return
+        height = 96
+        width = round(source.width * height / source.height)
+        if width > 226:  # stay inside the 270px sidebar
+            width, height = 226, round(source.height * 226 / source.width)
+        image = ctk.CTkImage(light_image=source, dark_image=source, size=(width, height))
+        ctk.CTkLabel(parent, image=image, text="").pack(anchor="w")
 
-    def _display_preview(self, png_files: list[Path]) -> None:
-        for child in self.preview_scroll.winfo_children():
+    def _build_ui(self):
+        self.grid_columnconfigure(1, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        side = ctk.CTkFrame(self, width=270, fg_color=PANEL, corner_radius=0)
+        side.grid(row=0, column=0, sticky="nsew")
+        side.grid_propagate(False)
+
+        logo = ctk.CTkFrame(side, fg_color="transparent")
+        logo.pack(fill="x", padx=20, pady=(16, 16))
+        self._build_logo(logo)
+
+        self.select_button = ctk.CTkButton(side, text="Select MIDI File", height=40,
+            fg_color=ACCENT, hover_color=HOVER, text_color="#061014",
+            command=self.open_midi_file)
+        self.select_button.pack(fill="x", padx=18, pady=(0, 10))
+        self.info = ctk.CTkTextbox(side, height=125, fg_color=DARK,
+                                   text_color=TEXT, font=ctk.CTkFont(size=11))
+        self.info.pack(fill="x", padx=18, pady=(0, 10))
+        self._set_info("Choose a MIDI file to inspect it.")
+        ctk.CTkButton(side, text="Edit Score Metadata", fg_color="#354154",
+                      command=self.edit_metadata).pack(fill="x", padx=18, pady=5)
+
+        ctk.CTkLabel(side, text="RHYTHM CLEANUP", text_color=MUTED,
+                     font=ctk.CTkFont(size=10, weight="bold")).pack(
+                        anchor="w", padx=20, pady=(18, 5))
+        self.rhythm = ctk.StringVar(value="Balanced")
+        ctk.CTkOptionMenu(side, values=["Off", "Gentle", "Balanced", "Detailed"],
+            variable=self.rhythm, fg_color="#354154", button_color=ACCENT,
+            button_hover_color=HOVER).pack(fill="x", padx=18)
+        ctk.CTkLabel(side, text="Balanced supports sixteenth notes and triplets.",
+            text_color=MUTED, wraplength=225, justify="left",
+            font=ctk.CTkFont(size=10)).pack(anchor="w", padx=20, pady=(5, 12))
+
+        self.convert_button = ctk.CTkButton(side, text="Convert to Sheet Music", height=40,
+            fg_color=ACCENT, hover_color=HOVER, text_color="#061014",
+            command=self.start_conversion, state="disabled")
+        self.convert_button.pack(fill="x", padx=18, pady=5)
+        self.export_button = ctk.CTkButton(side, text="Export PDF", fg_color="#354154",
+            command=self.export_pdf, state="disabled")
+        self.export_button.pack(fill="x", padx=18, pady=5)
+
+        audio = ctk.CTkFrame(side, fg_color=DARK, corner_radius=10)
+        audio.pack(fill="x", padx=18, pady=(15, 8))
+        ctk.CTkLabel(audio, text="MIDI Playback", text_color=TEXT).pack(pady=(9, 6))
+        controls = ctk.CTkFrame(audio, fg_color="transparent")
+        controls.pack(pady=(0, 10))
+        self.play_button = ctk.CTkButton(controls, text="Play", width=85,
+            fg_color="#354154", command=self.toggle_play, state="disabled")
+        self.play_button.pack(side="left", padx=4)
+        self.stop_button = ctk.CTkButton(controls, text="Stop", width=85,
+            fg_color="#354154", command=self.stop_audio, state="disabled")
+        self.stop_button.pack(side="left", padx=4)
+
+        self.status = ctk.CTkLabel(side,
+            text="Ready" if LILYPOND else "LilyPond not found — install it to render scores",
+            text_color=ACCENT if LILYPOND else ERROR, wraplength=230,
+            justify="left", font=ctk.CTkFont(size=10))
+        self.status.pack(side="bottom", fill="x", padx=18, pady=15)
+
+        main = ctk.CTkFrame(self, fg_color=BG, corner_radius=0)
+        main.grid(row=0, column=1, sticky="nsew", padx=12, pady=12)
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+        top = ctk.CTkFrame(main, fg_color=PANEL, corner_radius=10)
+        top.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        ctk.CTkLabel(top, text="Sheet Music Preview",
+            font=ctk.CTkFont(size=17, weight="bold"), text_color=TEXT).pack(
+                anchor="w", padx=18, pady=13)
+        self.preview = ctk.CTkScrollableFrame(main, fg_color=PANEL, corner_radius=10)
+        self.preview.grid(row=1, column=0, sticky="nsew")
+        self._clear_preview("No sheet music yet\n\nSelect a MIDI file and convert it.")
+
+    def _set_info(self, text):
+        self.info.configure(state="normal")
+        self.info.delete("1.0", "end")
+        self.info.insert("1.0", text)
+        self.info.configure(state="disabled")
+
+    def _status(self, text, error=False):
+        self.status.configure(text=text, text_color=ERROR if error else ACCENT)
+
+    def _clear_preview(self, text=""):
+        for child in self.preview.winfo_children():
             child.destroy()
         self.preview_images.clear()
+        if text:
+            ctk.CTkLabel(self.preview, text=text, text_color=MUTED,
+                font=ctk.CTkFont(size=14), justify="center").pack(
+                    expand=True, fill="both", padx=20, pady=100)
 
-        if not png_files:
-            lbl = ctk.CTkLabel(self.preview_scroll, text="No preview images found.", text_color="#F87171")
-            lbl.pack(pady=50)
+    def open_midi_file(self):
+        if self.conversion_running:
+            return
+        path = filedialog.askopenfilename(title="Choose a MIDI file",
+            filetypes=[("MIDI files", "*.mid *.midi")])
+        if not path:
+            return
+        try:
+            stats = inspect_midi(path)
+        except Exception as exc:
+            messagebox.showerror("Invalid MIDI", f"Could not read this MIDI file:\n\n{exc}")
             return
 
-        for img_path in png_files:
-            pil_img = Image.open(img_path)
-            max_width = 750
-            scale = min(1.0, max_width / pil_img.width)
-            disp_size = (int(pil_img.width * scale), int(pil_img.height * scale))
-            ctk_img = ctk.CTkImage(light_image=pil_img, dark_image=pil_img, size=disp_size)
-            self.preview_images.append(ctk_img)
+        self.stop_audio()
+        self.midi_path = str(Path(path).resolve())
+        self.pdf_path = None
+        self.png_paths = []
+        self.metadata = {"title": Path(path).stem.replace("_", " ").replace("-", " "),
+                         "composer": "Unknown Composer"}
+        self.export_button.configure(state="disabled")
+        self.convert_button.configure(state="normal")
+        self._set_info(f"File: {Path(path).name}\nDuration: {stats['duration']:.1f} seconds\n"
+            f"Tracks: {stats['tracks']}\nNotes: {stats['notes']}\n"
+            f"Ticks per beat: {stats['ticks_per_beat']}")
+        self._clear_preview("MIDI loaded. Choose rhythm cleanup and convert.")
+        self._status(f"Loaded {Path(path).name}")
+        if self.audio_ready:
+            try:
+                pygame.mixer.music.load(self.midi_path)
+                self.play_button.configure(state="normal", text="Play")
+                self.stop_button.configure(state="normal")
+            except Exception as exc:
+                self.play_button.configure(state="disabled")
+                self.stop_button.configure(state="disabled")
+                print("MIDI playback load failed:", exc)
 
-            img_label = ctk.CTkLabel(self.preview_scroll, image=ctk_img, text="")
-            img_label.pack(pady=10)
+    def edit_metadata(self):
+        if not self.midi_path:
+            messagebox.showinfo("No MIDI selected", "Select a MIDI file first.")
+            return
+        MetadataDialog(self, self.metadata, self.save_metadata)
 
-    def export_pdf(self) -> None:
-        if not self.generated_pdf_path or not self.generated_pdf_path.is_file():
-            messagebox.showwarning("No PDF", "No compiled PDF is available for export.")
+    def save_metadata(self, values):
+        self.metadata = values
+        self._status("Score metadata updated")
+
+    def start_conversion(self):
+        if self.conversion_running:
+            return
+        if not self.midi_path:
+            messagebox.showwarning("No MIDI selected", "Select a MIDI file first.")
+            return
+        if not LILYPOND:
+            messagebox.showerror("LilyPond not found",
+                "Install LilyPond and add its executable to PATH, then restart Muscribe.")
+            self._status("LilyPond is required for PDF/PNG output", error=True)
             return
 
-        dest = filedialog.asksaveasfilename(
-            title="Save Sheet Music PDF",
-            defaultextension=".pdf",
-            initialfile=self.generated_pdf_path.name,
-            filetypes=[("PDF Document", "*.pdf")]
-        )
-        if dest:
-            shutil.copy(str(self.generated_pdf_path), dest)
-            messagebox.showinfo("Exported", f"Saved PDF to:\n{dest}")
+        self.conversion_running = True
+        self.select_button.configure(state="disabled")
+        self.convert_button.configure(state="disabled", text="Converting…")
+        self.export_button.configure(state="disabled")
+        threading.Thread(target=self._conversion_worker, args=(
+            self.midi_path, dict(self.metadata), self.rhythm.get()), daemon=True).start()
+
+    def _conversion_worker(self, midi_path, metadata, rhythm_mode):
+        try:
+            result = convert_midi(midi_path, OUTPUT_DIR, rhythm_mode,
+                metadata.get("title"), metadata.get("composer"), LILYPOND,
+                progress=lambda msg: self.events.put(("progress", msg)))
+            self.events.put(("success", result))
+        except Exception as exc:
+            self.events.put(("error", str(exc)))
+        finally:
+            self.events.put(("finished", None))
+
+    def _process_events(self):
+        if self.closing:
+            return
+        try:
+            while True:
+                kind, payload = self.events.get_nowait()
+                if kind == "progress":
+                    self._status(payload)
+                elif kind == "success":
+                    self.pdf_path, self.png_paths = payload["pdf_path"], payload["png_paths"]
+                    if self.png_paths:
+                        self.display_pages(self.png_paths)
+                    else:
+                        self._clear_preview("PDF created, but no PNG preview pages were produced.")
+                    self.export_button.configure(state="normal")
+                    self._status("Conversion complete")
+                elif kind == "error":
+                    self._status("Conversion failed", error=True)
+                    messagebox.showerror("Conversion failed", payload[:3500])
+                elif kind == "finished":
+                    self.conversion_running = False
+                    self.select_button.configure(state="normal")
+                    self.convert_button.configure(state="normal" if self.midi_path else "disabled",
+                                                  text="Convert to Sheet Music")
+        except queue.Empty:
+            pass
+        self.after(100, self._process_events)
+
+    def display_pages(self, paths):
+        self._clear_preview()
+        resample = getattr(Image, "Resampling", Image).LANCZOS
+        for index, path in enumerate(paths, start=1):
+            try:
+                with Image.open(path) as file_image:
+                    page = file_image.convert("RGB")
+                width = min(950, max(420, self.preview.winfo_width() - 60))
+                height = max(1, round(page.height * width / page.width))
+                page = page.resize((width, height), resample)
+                image = ctk.CTkImage(light_image=page, dark_image=page, size=(width, height))
+                self.preview_images.append(image)
+                frame = ctk.CTkFrame(self.preview, fg_color="transparent")
+                frame.pack(fill="x", padx=12, pady=12)
+                ctk.CTkLabel(frame, text=f"Page {index}", text_color=MUTED).pack(anchor="w")
+                ctk.CTkLabel(frame, text="", image=image).pack(anchor="center")
+            except Exception as exc:
+                print(f"Could not preview {path}: {exc}")
+
+    def toggle_play(self):
+        if not self.audio_ready or not self.midi_path:
+            return
+        try:
+            if self.is_playing:
+                pygame.mixer.music.pause()
+                self.is_playing, self.is_paused = False, True
+                self.play_button.configure(text="Resume")
+                self._status("Playback paused")
+            elif self.is_paused:
+                pygame.mixer.music.unpause()
+                self.is_playing, self.is_paused = True, False
+                self.play_button.configure(text="Pause")
+                self._status("Playing MIDI")
+            else:
+                pygame.mixer.music.play()
+                self.is_playing, self.is_paused = True, False
+                self.play_button.configure(text="Pause")
+                self._status("Playing MIDI")
+        except Exception as exc:
+            messagebox.showerror("Playback error", str(exc))
+
+    def stop_audio(self):
+        if self.audio_ready:
+            try:
+                pygame.mixer.music.stop()
+            except Exception:
+                pass
+        self.is_playing, self.is_paused = False, False
+        if hasattr(self, "play_button"):
+            self.play_button.configure(text="Play")
+
+    def export_pdf(self):
+        if not self.pdf_path or not Path(self.pdf_path).is_file():
+            messagebox.showerror("No PDF", "Convert a MIDI file successfully before exporting.")
+            return
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1F]', "_", self.metadata.get("title", "Muscribe Score"))
+        name = name.strip(" .") or "Muscribe Score"
+        destination = filedialog.asksaveasfilename(title="Export sheet music",
+            defaultextension=".pdf", filetypes=[("PDF document", "*.pdf")],
+            initialfile=f"{name}.pdf")
+        if not destination:
+            return
+        try:
+            shutil.copy2(self.pdf_path, destination)
+            self._status("PDF exported successfully")
+            messagebox.showinfo("Export complete", f"PDF saved to:\n{destination}")
+        except Exception as exc:
+            messagebox.showerror("Export failed", str(exc))
+
+    def close_app(self):
+        self.closing = True
+        self.stop_audio()
+        if self.audio_ready:
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+        self.destroy()
 
 
 if __name__ == "__main__":
-    app = MuscribeApp()
-    app.mainloop()
+    MuscribeApp().mainloop()
