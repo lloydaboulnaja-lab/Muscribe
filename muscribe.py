@@ -1,12 +1,12 @@
 """
-Muscribe — Commit 6: Audio Playback & MIDI Auditioning Engine
-Git Commit: feat(audio): integrate pygame mixer for in-app MIDI preview with play pause and stop controls
+Muscribe — Commit 7: Multi-Track MIDI Inspection & Crash Hardening for Edge Cases
+Git Commit: fix(robustness): add mido metadata inspection and guard against unpitched percussion objects
 
 Features:
-- Seamless background MIDI playback via pygame.mixer
-- Play / Pause / Resume and Stop controls integrated in the control panel
-- Audio state decoupled from sheet music rendering so users can audition while viewing
-- Graceful degradation with clear fallback warnings if sound drivers or pygame are absent
+- Live MIDI file inspection via mido (track count, duration, notes, ticks per beat)
+- Informative inspection display banner in the control sidebar
+- Fix for crash on dense multi-track files (e.g. Adele): filters unpitched percussion objects
+- Prevents ValueError: min() arg is an empty sequence when splitting Grand Staff
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
+import mido
 from PIL import Image
 from music21 import clef as m21clef
 from music21 import converter, environment, metadata
@@ -39,6 +40,18 @@ RHYTHM_GRIDS = {
     "Balanced": (2, 3, 4),
     "Detailed": (2, 3, 4, 6, 8),
 }
+
+
+def inspect_midi(path: Path) -> dict:
+    """Extract structural metadata and note count using Mido."""
+    mid = mido.MidiFile(str(path))
+    notes = sum(msg.type == "note_on" and msg.velocity > 0 for track in mid.tracks for msg in track)
+    return {
+        "duration": mid.length,
+        "tracks": len(mid.tracks),
+        "notes": notes,
+        "ticks_per_beat": mid.ticks_per_beat,
+    }
 
 
 def locate_lilypond() -> str | None:
@@ -112,6 +125,9 @@ def _split_wide_parts(score, max_span=19):
         bass = m21stream.Part(id=f"{part.id}_bass")
 
         for n in part.recurse().notes:
+            # Skip unpitched percussion elements to prevent empty sequence error in min()
+            if not list(n.pitches):
+                continue
             offset = n.getOffsetInHierarchy(part)
             lowest = min(p.midi for p in n.pitches)
             if lowest < split:
@@ -213,7 +229,16 @@ class MuscribeApp(ctk.CTk):
         self.file_label = ctk.CTkLabel(
             self.sidebar, text="No file selected", text_color="#9CA3AF", font=ctk.CTkFont(size=12)
         )
-        self.file_label.pack(padx=20, pady=5)
+        self.file_label.pack(padx=20, pady=(5, 2))
+
+        # MIDI Info Display Box
+        self.info_box = ctk.CTkTextbox(
+            self.sidebar, height=85, fg_color="#0F1724", text_color="#9CA3AF",
+            font=ctk.CTkFont(family="Courier", size=11), activate_scrollbars=False
+        )
+        self.info_box.pack(padx=20, pady=(2, 6), fill="x")
+        self.info_box.insert("1.0", "No MIDI loaded\nTracks: -\nNotes: -\nLength: -")
+        self.info_box.configure(state="disabled")
 
         self.meta_btn = ctk.CTkButton(
             self.sidebar, text="Edit Metadata...", command=self.open_metadata_modal, fg_color="#2a2a2a"
@@ -342,6 +367,20 @@ class MuscribeApp(ctk.CTk):
             self.stop_audio()
             if self.audio_ready:
                 self.play_btn.configure(state="normal", text="Play MIDI", fg_color="#10B981")
+
+            try:
+                stats = inspect_midi(self.selected_midi_path)
+                info_text = (
+                    f"File: {self.selected_midi_path.name[:20]}\n"
+                    f"Length: {stats['duration']:.1f}s | Ticks: {stats['ticks_per_beat']}\n"
+                    f"Tracks: {stats['tracks']} | Notes: {stats['notes']}"
+                )
+                self.info_box.configure(state="normal")
+                self.info_box.delete("1.0", "end")
+                self.info_box.insert("1.0", info_text)
+                self.info_box.configure(state="disabled")
+            except Exception as e:
+                print(f"[WARNING] Could not parse MIDI metadata: {e}")
             self.score_title = self.selected_midi_path.stem.replace("_", " ").title()
             self.export_btn.configure(state="disabled")
             self.status_label.configure(text="MIDI Ready", text_color="#4BC6B9")
