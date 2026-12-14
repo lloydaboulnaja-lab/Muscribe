@@ -1,20 +1,16 @@
-"""
-Muscribe — Commit 8: Final UI Polish, Brand Asset Integration & Release Finalization
-Git Commit: feat(release): add Muscribe brand logo and finalize desktop UI
-
-Features:
-- Final Muscribe dark UI with custom branding and scrollable preview canvas
-- Brand logo loader for assets/image.png with graceful stylized text fallback
-- Full MIDI inspection via Mido and Metadata configuration modal
-- Integrated background MIDI audio auditioning via pygame
-- Multi-mode rhythm quantisation presets and robust Grand Staff range splitting
-- Decoupled dual-pass LilyPond compilation (vector PDF and raster PNG)
-- Complete hardening against unpitched percussion objects
-- Production export dialog and clean session lifecycle management
+"""Muscribe — MIDI to Sheet Music Converter (single file).
 
 Dependencies:
     pip install customtkinter pillow mido music21 pygame
-    LilyPond installed and accessible on PATH
+
+Install LilyPond separately:
+    https://lilypond.org/
+
+Notes:
+- Designed primarily for downloaded solo-piano MIDI files.
+- Quantisation is configurable; inspect the result for expressive/swing music.
+- The PDF render and the PNG preview render are separate LilyPond passes.
+  A valid PDF counts as success even if PNG previews fail.
 """
 
 from __future__ import annotations
@@ -32,6 +28,7 @@ from tkinter import filedialog, messagebox
 import customtkinter as ctk
 import mido
 from PIL import Image
+from music21 import beam as m21beam
 from music21 import chord as m21chord
 from music21 import converter, environment, meter, metadata, note as m21note
 from music21 import stream as m21stream
@@ -168,6 +165,15 @@ def _split_wide_parts(score, max_span=19):
     """Give wide-ranging parts a grand staff: notes below a natural split
     point move to a bass part, the rest stay in the top part. Parts whose
     range fits within max_span semitones are left untouched."""
+    pitched_parts = [
+        part for part in score.parts
+        if any(list(n.pitches) for n in part.recurse().notes)
+    ]
+    # Files that already have more than one pitched track (for example a
+    # separate right hand and left hand) are left as they are.
+    if len(pitched_parts) > 1:
+        return
+
     for part in list(score.parts):
         pitches = sorted({pitch.midi for n in part.recurse().notes for pitch in n.pitches})
         if not pitches or pitches[-1] - pitches[0] <= max_span:
@@ -231,6 +237,8 @@ def _patch_lilypond_header(ly_path, meta):
     text = re.sub(
         r"\s*\\include \"lilypond-book-preamble\.ly\"\n", "\n", text
     )
+    # Let LilyPond's own automatic beaming group the notes.
+    text = text.replace("\\autoBeamOff", "")
     composer = meta.composer if meta is not None else None
     if composer and "composer" not in text.split("\\score", 1)[0]:
         escaped = str(composer).replace("\\", "\\\\").replace('"', '\\"')
@@ -238,6 +246,141 @@ def _patch_lilypond_header(ly_path, meta):
             "\\header {", f'\\header {{\n composer = "{escaped}"', 1
         )
     ly_path.write_text(text, encoding="utf-8")
+
+
+def _grid_fit(onsets, step):
+    """Share of note starts that land within 3% of a step on the grid."""
+    if step <= 0 or not onsets:
+        return 0.0
+    tolerance = step * 0.03
+    hits = 0
+    for tick in onsets:
+        offset = tick % step
+        if min(offset, step - offset) <= tolerance:
+            hits += 1
+    return hits / len(onsets)
+
+
+def _normalise_midi_timing(midi_path, work_dir):
+    """Some MIDI files (often recorded or exported from a sequencer) store a
+    beat length that does not match the music, so every note looks like an
+    odd fraction of a beat. If the notes clearly follow a steady grid of
+    their own, rewrite the timing so that grid lines up with real beats.
+    Returns the path to use: the original file, or a corrected copy."""
+    midi = mido.MidiFile(str(midi_path))
+    tpb = midi.ticks_per_beat
+    onsets = []
+    for track in midi.tracks:
+        tick = 0
+        for message in track:
+            tick += message.time
+            if message.type == "note_on" and message.velocity > 0:
+                onsets.append(tick)
+    onsets = sorted(set(onsets))
+    if len(onsets) < 16:
+        return midi_path
+
+    # Already fits semiquavers or triplets of the stored beat: leave it alone.
+    if max(_grid_fit(onsets, tpb / 4), _grid_fit(onsets, tpb / 3)) >= 0.8:
+        return midi_path
+
+    # Treat the most common short gap between notes as a semiquaver.
+    gaps = [b - a for a, b in zip(onsets, onsets[1:]) if b - a >= tpb / 32]
+    if not gaps:
+        return midi_path
+    counts = {}
+    for gap in gaps:
+        counts[gap] = counts.get(gap, 0) + 1
+    base = max(counts, key=lambda g: sum(counts.get(g + d, 0) for d in (-1, 0, 1)))
+    # Refine it using every gap that is close to a whole number of semiquavers.
+    total = steps = 0
+    for gap in gaps:
+        k = round(gap / base)
+        if 1 <= k <= 8 and abs(gap / base - k) <= 0.1:
+            total += gap
+            steps += k
+    step = total / steps if steps else base
+    if sum(abs(g / step - round(g / step)) <= 0.15 for g in gaps) / len(gaps) < 0.8:
+        return midi_path  # no steady pulse, so don't guess
+
+    # If the pulse is a normal note length of the stored beat (a semiquaver,
+    # quaver, triplet and so on), the stored beat is right and the timing is
+    # just loose. Leave that to the rhythm cleanup setting.
+    ratio = step / (tpb / 4)
+    for simple in (1 / 4, 1 / 3, 1 / 2, 2 / 3, 1, 4 / 3, 3 / 2, 2, 3, 4, 6, 8):
+        if abs(ratio / simple - 1) <= 0.06:
+            stored_step = tpb / 4 * simple
+            near = sum(
+                min(t % stored_step, stored_step - t % stored_step) <= 0.15 * stored_step
+                for t in onsets
+            )
+            if near / len(onsets) >= 0.6:
+                return midi_path
+
+    # Follow the pulse through the piece. Each note start that sits close
+    # to the grid re-anchors it, so slow drift does not build up; notes
+    # that sit between grid points (like grace notes) are rounded only.
+    new_step = tpb / 4
+    anchors = []
+    anchor_tick, anchor_index = onsets[0], 0
+    last_index = 0
+    for tick in onsets:
+        raw = anchor_index + (tick - anchor_tick) / step
+        index = round(raw)
+        if abs(raw - index) <= 0.2:
+            anchor_tick, anchor_index = tick, index
+        if anchors and index < last_index:
+            index = last_index
+        last_index = index
+        anchors.append((tick, index * new_step))
+    # Start the music at the original first-note position on the new grid.
+    shift = round(onsets[0] / step) * new_step
+    anchors = [(t, n + shift) for t, n in anchors]
+
+    def remap(tick):
+        if tick <= anchors[0][0]:
+            return round(tick / step * new_step)
+        for (t0, n0), (t1, n1) in zip(anchors, anchors[1:]):
+            if tick <= t1:
+                if t1 == t0:
+                    return round(n1)
+                return round(n0 + (tick - t0) * (n1 - n0) / (t1 - t0))
+        t_last, n_last = anchors[-1]
+        return round(n_last + (tick - t_last) / step * new_step)
+
+    beat = step * 4
+    fixed = mido.MidiFile(type=midi.type, ticks_per_beat=tpb)
+    for track in midi.tracks:
+        timed = []
+        started = {}
+        tick = 0
+        for message in track:
+            tick += message.time
+            new_tick = remap(tick)
+            if message.type == "set_tempo":
+                # Keep the real playing speed.
+                message = message.copy(tempo=max(1, round(message.tempo * beat / tpb)))
+            elif message.type == "note_on" and message.velocity > 0:
+                started[(message.channel, message.note)] = new_tick
+            elif message.type in ("note_off", "note_on"):
+                begin = started.pop((message.channel, message.note), None)
+                if begin is not None:
+                    # Never let a note shrink to nothing.
+                    new_tick = max(new_tick, begin + round(new_step / 2))
+            timed.append((new_tick, message))
+        timed.sort(key=lambda item: item[0])
+        new_track = mido.MidiTrack()
+        previous = 0
+        for new_tick, message in timed:
+            new_tick = max(new_tick, previous)
+            new_track.append(message.copy(time=new_tick - previous))
+            previous = new_tick
+        fixed.tracks.append(new_track)
+
+    Path(work_dir).mkdir(parents=True, exist_ok=True)
+    fixed_path = Path(work_dir) / f"{_safe_stem(Path(midi_path).stem)}_timing.mid"
+    fixed.save(str(fixed_path))
+    return fixed_path
 
 
 def convert_midi(
@@ -273,7 +416,8 @@ def convert_midi(
     if progress:
         progress("Reading MIDI notes…")
 
-    score = converter.parse(str(midi_path))
+    source_path = _normalise_midi_timing(midi_path, output_dir)
+    score = converter.parse(str(source_path))
     if not list(score.recurse().notes):
         raise ValueError("This MIDI file contains no notes to engrave.")
 
@@ -318,6 +462,12 @@ def convert_midi(
 
     # Creates measures, ties and beams after rhythmic cleanup.
     score = score.makeNotation(inPlace=False)
+
+    # music21 sometimes leaves a beam open across bar lines, which stops
+    # LilyPond from breaking the line, so the music runs off the page.
+    # Clear its beams and let LilyPond beam the notes itself.
+    for event in score.recurse().notes:
+        event.beams = m21beam.Beams()
 
     output_dir.mkdir(parents=True, exist_ok=True)
     output_base = output_dir / f"{_safe_stem(midi_path.stem)}_score"
