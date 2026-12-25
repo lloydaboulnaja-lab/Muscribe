@@ -16,12 +16,14 @@ Notes:
 from __future__ import annotations
 
 import copy
+import math
 import queue
 import re
 import shutil
 import subprocess
 import threading
 import tkinter as tk
+from fractions import Fraction
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -30,8 +32,10 @@ import mido
 from PIL import Image
 from music21 import beam as m21beam
 from music21 import chord as m21chord
+from music21 import clef as m21clef
 from music21 import converter, environment, meter, metadata, note as m21note
 from music21 import stream as m21stream
+from music21 import tie as m21tie
 
 try:
     import pygame
@@ -82,6 +86,10 @@ RHYTHM_GRIDS = {
     "Balanced": (2, 3, 4),
     "Detailed": (2, 3, 4, 6, 8),
 }
+
+
+# Note lengths (in beats) that can be written as one plain or dotted note.
+PLAIN_LENGTHS = {Fraction(x) for x in ("1/4", "1/2", "3/4", "1", "3/2", "2", "3", "4")}
 
 
 def _output_file(output_base: Path, suffix: str) -> Path:
@@ -193,6 +201,10 @@ def _split_wide_parts(score, max_span=19):
             gap = min(candidate - max(below), min(above) - candidate)
             if gap > best_gap:
                 best_gap, split = gap, candidate
+        # Middle C is the usual piano split, so use it when notes fall on
+        # both sides of it. Otherwise keep the widest gap found above.
+        if pitches[0] < 60 < pitches[-1]:
+            split = 60
         if split is None:
             continue
 
@@ -225,6 +237,135 @@ def _split_wide_parts(score, max_span=19):
         score.remove(part)
         score.insert(index, treble)
         score.insert(index + 1, bass)
+
+
+def _tidy_staves(score, divisors=None):
+    """Rebuild each staff so it reads cleanly: one time signature, a clef
+    that suits its notes and all staves running to the same length.
+    With divisors given (any setting except Off), notes starting together
+    become one chord, each chord lasts until the next one starts, small
+    gaps after short (staccato) notes are filled, and every beat keeps to
+    one grid (sixteenths or triplets) so each bar adds up exactly."""
+    signatures = [ts for ts in score.recurse() if isinstance(ts, meter.TimeSignature)]
+    ratio = signatures[0].ratioString if signatures else "4/4"
+    parts = list(score.parts)
+    if not parts:
+        return score
+    end = max(float(part.highestTime) for part in parts)
+    # Finish on a full bar so every staff ends together.
+    bar = float(meter.TimeSignature(ratio).barDuration.quarterLength)
+    if bar > 0 and end % bar > 1e-6:
+        end += bar - end % bar
+
+    simplify = bool(divisors)
+    if simplify:
+        step = Fraction(1, max(d for d in divisors if d % 2 == 0))
+        triplets = 3 in divisors
+    tidy = m21stream.Score()
+    for part in parts:
+        events = [n for n in part.recurse().notes if list(n.pitches)]
+        if not events:
+            tidy.append(copy.deepcopy(part))
+            continue
+
+        raw = [
+            (Fraction(float(n.getOffsetInHierarchy(part))).limit_denominator(96),
+             Fraction(float(n.duration.quarterLength)).limit_denominator(96), n)
+            for n in events
+        ]
+
+        grids = {}
+        if simplify:
+            # Choose sixteenths or triplets for each beat, whichever fits its notes best.
+            by_beat = {}
+            for onset, _, _ in raw:
+                by_beat.setdefault(math.floor(onset), []).append(onset % 1)
+            for beat, fracs in by_beat.items():
+                duple = sum(abs(f - round(f / step) * step) for f in fracs)
+                third = sum(abs(f - Fraction(round(f * 3), 3)) for f in fracs)
+                grids[beat] = Fraction(1, 3) if triplets and third < duple else step
+
+        def snap(point):
+            if not simplify:
+                return point
+            beat = math.floor(point)
+            grid = grids.get(beat, step)
+            return beat + round((point - beat) / grid) * grid
+
+        groups = {}
+        for onset, length, n in raw:
+            start = snap(onset)
+            entry = groups.setdefault(start, [set(), []])
+            entry[0].update(p.nameWithOctave for p in n.pitches)
+            entry[1].append(length)
+
+        onsets = sorted(groups)
+        spans = []
+        for i, onset in enumerate(onsets):
+            names, lengths = groups[onset]
+            finish = onset + max(lengths)
+            if simplify:
+                finish = snap(finish)
+                if i + 1 < len(onsets):
+                    space = onsets[i + 1] - onset
+                    gap = space - (finish - onset)
+                    # Cut overlaps, and fill a gap no longer than the note itself.
+                    if gap < 0 or gap <= min(finish - onset, 1):
+                        finish = onsets[i + 1]
+                if finish <= onset:
+                    finish = onset + grids.get(math.floor(onset), step)
+                    if i + 1 < len(onsets):
+                        finish = min(finish, onsets[i + 1])
+            spans.append((onset, finish, sorted(names, key=lambda x: m21note.Note(x).pitch.midi)))
+
+        staff = m21stream.Part(id=part.id)
+        staff.insert(0, meter.TimeSignature(ratio))
+        midis = sorted(p.midi for n in events for p in n.pitches)
+        middle = midis[len(midis) // 2]
+        staff.insert(0, m21clef.BassClef() if middle < 60 else m21clef.TrebleClef())
+
+        def pieces(a, b):
+            # Split at beat lines unless the length is one plain note value.
+            if not simplify or (a % step == 0 and b % step == 0 and (b - a) in PLAIN_LENGTHS):
+                return [(a, b)]
+            cuts = [a] + [Fraction(x) for x in range(math.floor(a) + 1, math.ceil(b))] + [b]
+            out = []
+            for x, y in zip(cuts, cuts[1:]):
+                if out and x == int(x) and y == int(y) and out[-1][0] == int(out[-1][0]) and out[-1][1] == x:
+                    out[-1] = (out[-1][0], y)
+                else:
+                    out.append((x, y))
+            return out
+
+        def place(a, b, names):
+            bits = pieces(a, b)
+            for k, (x, y) in enumerate(bits):
+                if names is None:
+                    item = m21note.Rest()
+                elif len(names) == 1:
+                    item = m21note.Note(names[0])
+                else:
+                    item = m21chord.Chord(names)
+                item.duration.quarterLength = y - x
+                if names is not None and len(bits) > 1:
+                    kind = "start" if k == 0 else "stop" if k == len(bits) - 1 else "continue"
+                    item.tie = m21tie.Tie(kind)
+                staff.insert(x, item)
+
+        # Write the silences as rests so bars line up across the staves.
+        filled = Fraction(0)
+        for onset, finish, names in spans:
+            if finish <= onset:
+                continue
+            if onset > filled:
+                place(filled, onset, None)
+            place(onset, finish, names)
+            filled = max(filled, finish)
+        total = Fraction(end).limit_denominator(96)
+        if total > filled:
+            place(filled, total, None)
+        tidy.insert(0, staff)
+    return tidy
 
 
 def _patch_lilypond_header(ly_path, meta):
@@ -449,6 +590,10 @@ def convert_midi(
     _split_wide_parts(score)
 
     _ensure_time_signatures(score)
+
+    # With rhythm cleanup on, also merge notes into chords, fill small gaps
+    # and keep every bar exact so LilyPond can break the lines.
+    score = _tidy_staves(score, divisors)
 
     if score.metadata is None:
         score.metadata = metadata.Metadata()
