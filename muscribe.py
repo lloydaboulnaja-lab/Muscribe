@@ -21,6 +21,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import tkinter as tk
 from fractions import Fraction
@@ -46,10 +47,19 @@ except ImportError:
 # ---------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------
-APP_DIR = Path(__file__).resolve().parent
-OUTPUT_DIR = APP_DIR / "output"
+# When packaged with PyInstaller, bundled files (the logo) are unpacked to
+# sys._MEIPASS, while the lilypond folder sits next to Muscribe.exe.
+if getattr(sys, "frozen", False):
+    APP_DIR = Path(sys.executable).resolve().parent
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))
+    # The app folder may not be writable, so save scores in Documents.
+    OUTPUT_DIR = Path.home() / "Documents" / "Muscribe"
+else:
+    APP_DIR = Path(__file__).resolve().parent
+    RESOURCE_DIR = APP_DIR
+    OUTPUT_DIR = APP_DIR / "output"
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-LOGO_PATH = APP_DIR / "assets" / "image.png"
+LOGO_PATH = RESOURCE_DIR / "assets" / "image.png"
 
 BG, PANEL, DARK = "#090D14", "#151D2B", "#0F1724"
 ACCENT, HOVER = "#4BC6B9", "#36A99E"
@@ -162,6 +172,8 @@ def _run_lilypond(lilypond, format_flags, output_base, ly_path, output_dir):
             text=True,
             timeout=180,
             check=False,
+            # Stop a console window flashing up when run as a packaged app.
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("LilyPond timed out after 180 seconds.") from exc
