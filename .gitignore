@@ -5,3 +5,8 @@ output/
 *.ps
 *.png
 
+build/
+test/
+
+lilypond/
+__pycache__/
